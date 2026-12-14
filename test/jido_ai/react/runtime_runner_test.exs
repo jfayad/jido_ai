@@ -53,6 +53,23 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     end
   end
 
+  defmodule BlockingValidationTool do
+    use Jido.Action,
+      name: "blocking_validation_tool",
+      description: "Waits in parameter validation before the action timeout starts",
+      schema: Zoi.object(%{})
+
+    @impl true
+    def on_before_validate_params(params) do
+      receive do
+        :release -> {:ok, params}
+      end
+    end
+
+    @impl true
+    def run(_params, _context), do: {:ok, %{}}
+  end
+
   defmodule CalculatorTool do
     use Jido.Action,
       name: "calculator",
@@ -407,12 +424,65 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     query = [ContentPart.text("Describe this"), image]
     config = Config.new(%{model: :capable, tools: %{}})
 
-    events = ReAct.stream(query, config, request_id: "req_multimodal", run_id: "run_multimodal") |> Enum.to_list()
+    events =
+      ReAct.stream(query, config,
+        request_id: "req_multimodal",
+        run_id: "run_multimodal",
+        name: "person_42"
+      )
+      |> Enum.to_list()
 
     assert_receive {:messages, messages}
     assert Enum.any?(events, &(&1.kind == :request_started and &1.data.query =~ "[Image]"))
-    assert [%{role: :user, content: [text, ^image]}] = messages
+    assert [%{role: :user, content: [text, ^image], name: "person_42"}] = messages
     assert text.text == "Describe this"
+  end
+
+  test "projects a named user through the standard ReAct request path" do
+    parent = self()
+
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
+      send(parent, {:named_messages, messages})
+
+      {:ok,
+       responses_stream_response(
+         [ReqLLM.StreamChunk.text("Hello")],
+         %{finish_reason: :stop},
+         model
+       )}
+    end)
+
+    config = Config.new(%{model: :capable, tools: %{}})
+
+    ReAct.stream("Say hello", config, name: "person_42") |> Enum.to_list()
+
+    assert_receive {:named_messages, [%{role: :user, content: "Say hello", name: "person_42"}]}
+  end
+
+  test "projects a named continuation query through the standard ReAct request path" do
+    parent = self()
+
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
+      send(parent, {:continued_messages, messages})
+
+      {:ok,
+       responses_stream_response(
+         [ReqLLM.StreamChunk.text("Continued")],
+         %{finish_reason: :stop},
+         model
+       )}
+    end)
+
+    state = Jido.AI.Reasoning.ReAct.State.new("Initial", nil)
+    config = Config.new(%{model: :capable, tools: %{}})
+
+    ReAct.stream_from_state(state, config, query: "Follow up", name: "person_42") |> Enum.to_list()
+
+    assert_receive {:continued_messages,
+                    [
+                      %{role: :user, content: "Initial"},
+                      %{role: :user, content: "Follow up", name: "person_42"}
+                    ]}
   end
 
   test "emits ordered event envelopes for a final-answer run" do
@@ -962,11 +1032,13 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     assert Enum.any?(events, &(&1.kind == :request_failed))
   end
 
-  test "native output rejects mixed final-answer and action calls without executing actions" do
+  test "native output gracefully executes mixed action calls before accepting the final answer" do
+    arguments = %{"category" => "billing", "confidence" => 0.91, "summary" => "Total is 5"}
+
     Mimic.stub(ReqLLM.Generation, :stream_text, fn model, _messages, _opts ->
       chunks = [
         ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "mixed_calc", index: 0}),
-        ReqLLM.StreamChunk.tool_call(Output.native_tool_name(), %{}, %{id: "mixed_final", index: 1})
+        ReqLLM.StreamChunk.tool_call(Output.native_tool_name(), arguments, %{id: "mixed_final", index: 1})
       ]
 
       {:ok, responses_stream_response(chunks, %{finish_reason: :tool_calls}, model)}
@@ -980,15 +1052,45 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
       })
 
     events = ReAct.stream("Classify this ticket", config) |> Enum.to_list()
-    assert Enum.any?(events, &(&1.kind == :request_failed))
-    refute Enum.any?(events, &(&1.kind == :tool_started))
+    assert Enum.find(events, &(&1.kind == :request_completed)).data.result.summary == "Total is 5"
+    assert Enum.any?(events, &(&1.kind == :tool_started and &1.tool_call_id == "mixed_calc"))
+    refute Enum.any?(events, &(&1.kind == :request_failed))
     checkpoint = Enum.find(Enum.reverse(events), &(&1.kind == :checkpoint and &1.data.reason == :terminal))
-    assert {:ok, failed_state, _claims} = ReAct.Token.decode_state(checkpoint.data.token, config)
-    messages = AIContext.to_messages(failed_state.context)
+    assert {:ok, completed_state, _claims} = ReAct.Token.decode_state(checkpoint.data.token, config)
+    assert completed_state.pending_native_output == nil
+    messages = AIContext.to_messages(completed_state.context)
 
     for id <- ["mixed_calc", "mixed_final"] do
       assert Enum.any?(messages, &(message_role(&1) == :tool and &1[:tool_call_id] == id))
     end
+  end
+
+  test "native output can accept a mixed final answer early and skip action calls" do
+    arguments = %{"category" => "account", "confidence" => 0.99, "summary" => "Done early"}
+
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, _messages, _opts ->
+      chunks = [
+        ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "early_calc", index: 0}),
+        ReqLLM.StreamChunk.tool_call(Output.native_tool_name(), arguments, %{id: "early_final", index: 1})
+      ]
+
+      {:ok, responses_stream_response(chunks, %{finish_reason: :tool_calls}, model)}
+    end)
+
+    config =
+      Config.new(%{
+        model: :capable,
+        tools: %{CalculatorTool.name() => CalculatorTool},
+        output: [schema: ticket_schema(), mode: :native, end_strategy: :early]
+      })
+
+    events = ReAct.stream("Classify this ticket", config) |> Enum.to_list()
+    assert Enum.find(events, &(&1.kind == :request_completed)).data.result.summary == "Done early"
+    refute Enum.any?(events, &(&1.kind == :tool_started))
+
+    assert Enum.any?(events, fn event ->
+             event.kind == :tool_completed and event.tool_call_id == "early_calc" and event.data.skipped
+           end)
   end
 
   test "repair receives the full conversation and complete answer when native enforcement is ignored" do
@@ -1437,6 +1539,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
           assert :ok =
                    PendingInputServer.enqueue(pending_input_server, %{
                      content: "Actually answer Q2",
+                     name: "person_42",
                      source: "/test/runtime",
                      refs: %{origin: "suite"}
                    })
@@ -1451,6 +1554,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
         2 ->
           assert user_contents(messages) == ["Q1", "Actually answer Q2"]
           assert assistant_contents(messages) == ["A1"]
+          assert Enum.any?(messages, &(&1[:content] == "Actually answer Q2" and &1[:name] == "person_42"))
 
           {:ok,
            responses_stream_response(
@@ -1475,6 +1579,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
 
     input_injected = Enum.find(events, &(&1.kind == :input_injected))
     assert input_injected.data.content == "Actually answer Q2"
+    assert input_injected.data.name == "person_42"
     assert input_injected.data.source == "/test/runtime"
     assert input_injected.data.refs == %{origin: "suite"}
 
@@ -1937,14 +2042,27 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
   test "continuation model survives checkpoints and old checkpoints remain readable" do
     alias Jido.AI.Reasoning.ReAct.State
 
-    state = State.new("Calculate", nil) |> State.put_llm_response_id("resp_1", "openai:gpt-4o-mini")
+    pending_output = %{id: "final_1", name: Output.native_tool_name(), arguments: %{"summary" => "Done"}}
+
+    state =
+      State.new("Calculate", nil)
+      |> State.put_llm_response_id("resp_1", "openai:gpt-4o-mini")
+      |> State.put_pending_native_output(pending_output)
+
     checkpoint = State.minimal_checkpoint_map(state)
     assert {:ok, restored} = State.from_checkpoint_map(checkpoint)
     assert restored.llm_response_model == "openai:gpt-4o-mini"
     assert restored.llm_response_id == "resp_1"
+    assert restored.pending_native_output == pending_output
 
-    assert {:ok, legacy} = checkpoint |> Map.delete(:llm_response_model) |> State.from_checkpoint_map()
+    assert {:ok, legacy} =
+             checkpoint
+             |> Map.delete(:llm_response_model)
+             |> Map.delete(:pending_native_output)
+             |> State.from_checkpoint_map()
+
     assert legacy.llm_response_model == nil
+    assert legacy.pending_native_output == nil
   end
 
   test "passes previous_response_id between streaming tool rounds for OpenAI Responses models" do
@@ -2265,7 +2383,7 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     assert request_completed.data.result == "Result is 5"
   end
 
-  test "retries tool execution and reports attempts in tool_completed" do
+  test "allows retry backoff beyond the first attempt timeout and reports both attempts" do
     Mimic.stub(ReqLLM.Generation, :stream_text, fn model, _messages, _opts ->
       count = :persistent_term.get({__MODULE__, :llm_call_count}, 0) + 1
       :persistent_term.put({__MODULE__, :llm_call_count}, count)
@@ -2291,8 +2409,9 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
       Config.new(%{
         model: :capable,
         tools: %{RetryTool.name() => RetryTool},
-        tool_max_retries: 2,
-        tool_retry_backoff_ms: 0
+        tool_timeout_ms: 100,
+        tool_max_retries: 1,
+        tool_retry_backoff_ms: 250
       })
 
     events =
@@ -2306,6 +2425,56 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     refute is_nil(tool_completed)
     assert tool_completed.data.attempts == 2
     assert match?({:ok, _, _}, tool_completed.data.result)
+  end
+
+  test "reports a tool task timeout and completes the round with the other tool results" do
+    parent = self()
+
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
+      if Enum.any?(messages, &(&1.role == :tool)) do
+        send(parent, {:messages_after_tool_timeout, messages})
+
+        {:ok,
+         responses_stream_response(
+           [ReqLLM.StreamChunk.text("Tool round complete")],
+           %{finish_reason: :stop, usage: %{input_tokens: 2, output_tokens: 1}},
+           model
+         )}
+      else
+        {:ok,
+         responses_stream_response(
+           [
+             ReqLLM.StreamChunk.tool_call("blocking_validation_tool", %{}, %{id: "tc_timeout"}),
+             ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "tc_calculator"})
+           ],
+           %{finish_reason: :tool_calls, usage: %{input_tokens: 5, output_tokens: 3}},
+           model
+         )}
+      end
+    end)
+
+    config =
+      Config.new(%{
+        model: :capable,
+        tools: %{BlockingValidationTool.name() => BlockingValidationTool, CalculatorTool.name() => CalculatorTool},
+        tool_timeout_ms: 100,
+        tool_max_retries: 0
+      })
+
+    events = ReAct.stream("Run both tools", config) |> Enum.to_list()
+
+    assert [
+             %{tool_call_id: "tc_timeout", data: %{result: {:error, %{type: :timeout}, []}}},
+             %{tool_call_id: "tc_calculator", data: %{result: {:ok, %{result: 5}, []}}}
+           ] = Enum.filter(events, &(&1.kind == :tool_completed))
+
+    assert_receive {:messages_after_tool_timeout, messages}
+    assert %{content: content} = Enum.find(messages, &(&1[:tool_call_id] == "tc_timeout"))
+    assert {:ok, %{"ok" => false, "error" => %{"type" => "timeout"}}} = Jason.decode(content)
+
+    assert Enum.any?(events, &(&1.kind == :checkpoint and &1.data.reason == :after_tools))
+    assert %{kind: :request_completed, data: %{result: "Tool round complete", usage: usage}} = List.last(events)
+    assert %{input_tokens: 7, output_tokens: 4} = usage
   end
 
   test "marks only the real load_skill action durable in runtime events" do

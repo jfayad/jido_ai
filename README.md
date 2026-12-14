@@ -1,5 +1,23 @@
 # Jido.AI
 
+> [!IMPORTANT]
+> ### Jido v2 maintenance
+>
+> **Jido v2 is maintained for one year after Jido 3.0.0 stable is released.**
+> During that year, we will provide:
+>
+> - Security fixes
+> - Critical bug fixes
+> - Dependency updates needed for v2 compatibility
+>
+> #### Upgrading to Jido v3?
+>
+> Use the [`jido` package](https://hex.pm/packages/jido), which includes
+> AI Agents and tools.
+>
+> - [v2-to-v3 migration guide](https://github.com/agentjido/jido/blob/main/guides/reference/v2-to-v3-migration.md)
+> - [Jido v3 source](https://github.com/agentjido/jido/tree/main)
+
 [![Hex.pm](https://img.shields.io/hexpm/v/jido_ai.svg)](https://hex.pm/packages/jido_ai)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/jido_ai/)
 [![CI](https://github.com/agentjido/jido_ai/actions/workflows/ci.yml/badge.svg)](https://github.com/agentjido/jido_ai/actions/workflows/ci.yml)

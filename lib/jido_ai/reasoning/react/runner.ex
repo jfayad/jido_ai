@@ -25,6 +25,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   @cleanup_wait_ms 25
   @stream_control_wait_ms 10
+  @tool_attempt_grace_ms 50
   @openai_websocket_session_key {__MODULE__, :openai_websocket_session}
 
   # Injected as a user message when the agent repeats the exact same tool
@@ -34,6 +35,8 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   @type stream_opt ::
           {:request_id, String.t()}
           | {:run_id, String.t()}
+          | {:name, String.t()}
+          | {:query, String.t() | [ReqLLM.Message.ContentPart.t()]}
           | {:state, State.t()}
           | {:task_supervisor, pid() | atom()}
           | {:context, map()}
@@ -46,7 +49,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     initial_state =
       case Keyword.get(opts, :state) do
         %State{} = state -> state
-        _ -> State.new(query, config.system_prompt, request_id_opts(opts))
+        _ -> State.new(query, config.system_prompt, initial_state_opts(opts))
       end
 
     build_stream(initial_state, config, Keyword.put(opts, :query, query), emit_start?: true)
@@ -61,8 +64,8 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
     state =
       case query do
-        q when is_binary(q) and q != "" -> append_query(state, q)
-        q when is_list(q) -> append_query(state, q)
+        q when is_binary(q) and q != "" -> append_query(state, q, opts)
+        q when is_list(q) -> append_query(state, q, opts)
         _ -> state
       end
 
@@ -176,6 +179,15 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
           {:error, state, reason, error_type} ->
             fail_run(state, owner, ref, config, reason, error_type)
+        end
+
+      is_map(state.pending_native_output) ->
+        completed = complete_pending_native_output(state, owner, ref)
+
+        case maybe_continue_after_final_answer(completed, owner, ref, config, context) do
+          {:continue, state} -> run_loop(state, owner, ref, config, context)
+          {:complete, state} -> state
+          {:error, state, reason, error_type} -> fail_run(state, owner, ref, config, reason, error_type)
         end
 
       state.iteration > config.max_iterations ->
@@ -329,16 +341,39 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp finish_llm_turn(state, owner, ref, config, turn) do
     case Output.native_tool_call(config.output, turn.tool_calls) do
       {:ok, call} ->
-        state =
-          acknowledge_output_calls(state, owner, ref, [call], {:ok, "Final answer received for schema validation."})
-
-        completed =
-          state
-          |> State.put_status(:completed)
-          |> State.put_result(call.arguments)
+        completed = accept_native_output(state, owner, ref, call)
 
         {completed, _token} = emit_checkpoint(completed, owner, ref, config, :after_llm)
         {:final_answer, completed}
+
+      {:mixed, final_call, action_calls} ->
+        case config.output.end_strategy do
+          :early ->
+            state =
+              acknowledge_output_calls(
+                state,
+                owner,
+                ref,
+                action_calls,
+                {:error, "Skipped because the final answer ended this run."},
+                native_output: false,
+                skipped: true
+              )
+
+            completed = accept_native_output(state, owner, ref, final_call)
+            {completed, _token} = emit_checkpoint(completed, owner, ref, config, :after_llm)
+            {:final_answer, completed}
+
+          :graceful ->
+            {state, _token} = emit_checkpoint(state, owner, ref, config, :after_llm)
+
+            state =
+              state
+              |> State.put_pending_native_output(native_output_call_map(final_call))
+              |> State.put_status(:awaiting_tools)
+
+            {:tool_calls, state, action_calls}
+        end
 
       :none ->
         {state, _token} = emit_checkpoint(state, owner, ref, config, :after_llm)
@@ -357,14 +392,17 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
             owner,
             ref,
             turn.tool_calls,
-            {:error, "Final output must be submitted alone. No actions in this batch were executed."}
+            {:error, "Only one final output can be submitted. No actions in this batch were executed."}
           )
 
         {:error, state, reason, :output_validation}
     end
   end
 
-  defp acknowledge_output_calls(state, owner, ref, calls, result) do
+  defp acknowledge_output_calls(state, owner, ref, calls, result, opts \\ []) do
+    native_output? = Keyword.get(opts, :native_output, true)
+    skipped? = Keyword.get(opts, :skipped, false)
+
     Enum.reduce(calls, state, fn call, state ->
       # The parent agent projects tool responses from runtime events. Retain the
       # same reply in standalone and parent history, including rejected batches.
@@ -380,7 +418,8 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
             result: result,
             attempts: 0,
             duration_ms: 0,
-            native_output: true
+            native_output: native_output?,
+            skipped: skipped?
           },
           tool_call_id: call.id,
           tool_name: call.name
@@ -389,6 +428,23 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
       context = AIContext.append_tool_result(state.context, call.id, call.name, Turn.format_tool_result_content(result))
       %{state | context: context}
     end)
+  end
+
+  defp accept_native_output(state, owner, ref, call) do
+    state
+    |> acknowledge_output_calls(owner, ref, [call], {:ok, "Final answer received for schema validation."})
+    |> State.put_status(:completed)
+    |> State.put_result(call.arguments)
+  end
+
+  defp complete_pending_native_output(%State{pending_native_output: call} = state, owner, ref) do
+    state
+    |> State.clear_pending_native_output()
+    |> accept_native_output(owner, ref, call)
+  end
+
+  defp native_output_call_map(call) do
+    %{id: call.id, name: call.name, arguments: call.arguments}
   end
 
   defp build_turn_request(%State{} = state, %Config{} = config, runtime_context) do
@@ -806,22 +862,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
           {results, heartbeat_last_seq} =
             try do
-              mapped =
-                pending
-                |> Task.async_stream(
-                  fn call -> execute_tool_with_retries(call, tool_config, context) end,
-                  ordered: true,
-                  max_concurrency: tool_config.tool_exec.concurrency,
-                  timeout: tool_config.tool_exec.timeout_ms + 50
-                )
-                |> Enum.map(fn
-                  {:ok, result} -> result
-                  {:exit, reason} -> {:error, %{type: :task_exit, reason: inspect(reason)}}
-                end)
+              results = execute_tool_batch(pending, tool_config, context)
 
               # Synchronously stop the heartbeat and learn the highest seq it
               # allocated, so the runner can resume above that range.
-              {mapped, stop_tool_heartbeat(heartbeat)}
+              {results, stop_tool_heartbeat(heartbeat)}
             after
               # Crash-safety net: guarantee the heartbeat process is gone even if
               # the tool block raised before the synchronous stop ran.
@@ -872,10 +917,6 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
                   {:error, reason} ->
                     {:halt, {:error, acc, reason}}
                 end
-
-              {:error, reason}, {:ok, acc, context_acc, result_acc} ->
-                Logger.error("tool task failure", reason: inspect(reason))
-                {:cont, {:ok, acc, context_acc, result_acc}}
             end)
 
           case transformed_results do
@@ -1103,6 +1144,45 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp delete_in_path(map, _path), do: map
+
+  defp execute_tool_batch(pending, %Config{tool_exec: tool_exec} = config, context) do
+    timeout_ms = normalize_timeout(tool_exec[:timeout_ms])
+    max_retries = normalize_retry_count(tool_exec[:max_retries])
+    backoff_ms = normalize_backoff(tool_exec[:retry_backoff_ms])
+    task_timeout_ms = (timeout_ms + @tool_attempt_grace_ms) * (max_retries + 1) + backoff_ms * max_retries
+
+    pending
+    |> Task.async_stream(
+      fn call -> execute_tool_with_retries(call, config, context) end,
+      ordered: true,
+      max_concurrency: tool_exec.concurrency,
+      timeout: task_timeout_ms,
+      on_timeout: :kill_task,
+      zip_input_on_exit: true
+    )
+    |> Enum.map(fn
+      {:ok, result} ->
+        result
+
+      {:exit, {call, :timeout}} ->
+        error =
+          Error.error_envelope(
+            :timeout,
+            "Tool execution timed out",
+            %{tool_name: call.name, timeout_ms: task_timeout_ms},
+            true
+          )
+
+        # The worker did not report an attempt count. Record one attempt.
+        {call, {:error, error, []}, 1, task_timeout_ms}
+
+      {:exit, {call, reason}} ->
+        reason = inspect(reason)
+        Logger.error("tool task failure", reason: reason)
+        error = Error.error_envelope(:task_exit, "Tool task exited", %{tool_name: call.name, reason: reason})
+        {call, {:error, error, []}, 1, 0}
+    end)
+  end
 
   defp execute_tool_with_retries(%PendingToolCall{} = pending_call, %Config{} = config, context) do
     module = pending_call.action_module || Map.get(config.tools, pending_call.name)
@@ -1540,9 +1620,9 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     end
   end
 
-  defp request_id_opts(opts) do
+  defp initial_state_opts(opts) do
     opts
-    |> Keyword.take([:request_id, :run_id])
+    |> Keyword.take([:request_id, :run_id, :name])
   end
 
   defp latest_query(%State{} = state) do
@@ -1553,8 +1633,9 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     end
   end
 
-  defp append_query(%State{} = state, query) when is_binary(query) or is_list(query) do
-    %{state | context: AIContext.append_user(state.context, query), status: :running, updated_at_ms: now_ms()}
+  defp append_query(%State{} = state, query, opts) when (is_binary(query) or is_list(query)) and is_list(opts) do
+    context = AIContext.append_user(state.context, query, name: Keyword.get(opts, :name))
+    %{state | context: context, status: :running, updated_at_ms: now_ms()}
   end
 
   defp maybe_thinking_opt(nil), do: []
@@ -1847,13 +1928,14 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
         next_state =
           Enum.reduce(items, state, fn item, acc ->
             refs = normalize_optional_refs(item[:refs])
-            next_context = AIContext.append_user(acc.context, item.content, refs: refs)
+            next_context = AIContext.append_user(acc.context, item.content, name: item[:name], refs: refs)
             next_state = %{acc | context: next_context}
 
             {next_state, _} =
               emit_event(next_state, owner, ref, :input_injected, %{
                 input_id: item.id,
                 content: item.content,
+                name: item[:name],
                 source: item.source,
                 refs: refs,
                 at_ms: item.at_ms
